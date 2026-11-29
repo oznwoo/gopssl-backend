@@ -7,7 +7,6 @@ from database.session import get_db
 from core.security import verify_and_update_password, create_access_token, hash_password
 from core.refresh_tokens import issue_refresh_token, rotate_refresh_token, revoke_refresh_token
 from schemas.user import Token, RefreshTokenBody
-from dependencies import optional_oauth2_scheme, user_from_access_token
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -60,26 +59,20 @@ def login(form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depend
     return _token_response(user.id, refresh)
 
 @router.post("/refresh", response_model=Token)
-def refresh_token(
-    body: Optional[RefreshTokenBody] = Body(None),
-    bearer: Optional[str] = Depends(optional_oauth2_scheme),
-    db: Session = Depends(get_db),
-):
+def refresh_token(body: Optional[RefreshTokenBody] = Body(None), db: Session = Depends(get_db)):
     """
-    토큰 갱신.
+    토큰 갱신: 바디의 refresh_token을 검증해 회전하고 새 액세스 + 새 리프레시 토큰을 반환한다.
 
-    - 새 방식: 바디에 refresh_token → 검증 후 회전, 새 액세스 + 새 리프레시 토큰 반환
-    - 구버전 앱 호환: 바디 없이 유효한 Bearer 액세스 토큰 → 새 액세스 토큰만 반환
+    예전의 "Bearer 액세스 토큰만으로 갱신" 방식은 없앴다 (진우 결정, 11/29).
+    그 방식은 리프레시 토큰 폐기(로그아웃·비밀번호 변경)를 우회할 수 있었고, 배포된 앱은 만료된 뒤에만
+    갱신을 요청해서 그 방식으로는 어차피 항상 실패하고 있었다. 리프레시 토큰이 없으면 401.
     """
-    if body is not None and body.refresh_token:
-        user_id, new_refresh = rotate_refresh_token(db, body.refresh_token)
-        db.commit()
-        return _token_response(user_id, new_refresh)
+    if body is None or not body.refresh_token:
+        raise HTTPException(status_code=401, detail="리프레시 토큰이 유효하지 않거나 만료되었습니다.")
 
-    if not bearer:
-        raise HTTPException(status_code=401, detail="토큰이 유효하지 않거나 만료되었습니다.")
-    current_user = user_from_access_token(bearer, db)
-    return _token_response(current_user.id, None)
+    user_id, new_refresh = rotate_refresh_token(db, body.refresh_token)
+    db.commit()
+    return _token_response(user_id, new_refresh)
 
 
 @router.post("/logout")
@@ -94,7 +87,7 @@ def logout(body: Optional[RefreshTokenBody] = Body(None), db: Session = Depends(
     return {"message": "로그아웃되었습니다. 클라이언트에서 토큰을 삭제해주세요."}
 
 
-def _token_response(user_id: int, refresh: Optional[str]) -> dict:
+def _token_response(user_id: int, refresh: str) -> dict:
     # 액세스 토큰 유효시간은 ACCESS_TOKEN_EXPIRE_MINUTES(기본 1440분 = 24시간)를 따른다
     access = create_access_token(data={"sub": str(user_id)})
     return {"access_token": access, "token_type": "bearer", "refresh_token": refresh}

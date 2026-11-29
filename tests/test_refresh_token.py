@@ -2,9 +2,9 @@
 리프레시 토큰 (노션 23a / 이슈 #23).
 
 - 가입·로그인 → access_token + refresh_token
-- /auth/refresh: refresh_token 바디 → 회전 / 바디 없음 + Bearer → 구버전 방식
+- /auth/refresh: refresh_token 바디 → 회전. Bearer만으로 갱신하던 옛 방식은 없앰(401)
 - 폐기된 리프레시 재사용 → 401 + 그 사용자 리프레시 전부 폐기
-- 만료·로그아웃·비밀번호 변경·탈퇴 후 리프레시 401
+- 만료·로그아웃·비밀번호 변경·탈퇴 후 리프레시 401, 로그아웃은 같은 로그인 묶음(family) 전체 폐기
 - 액세스 토큰 유효시간 기본 24시간, DB에는 리프레시 토큰 해시만 저장
 """
 import hashlib
@@ -205,6 +205,39 @@ def test_legacy_logout_with_bearer_only_still_200(client):
     assert client.post("/auth/logout", headers=bearer(access)).status_code == 200
 
 
+def test_logout_with_stale_token_revokes_latest_of_same_login(client):
+    """탈취한 쪽이 101번 회전해 둬도, 원래 토큰으로 로그아웃하면 그 로그인의 최신 토큰까지 폐기된다."""
+    original = signup(client)["refresh_token"]
+    other_device = signin(client)["refresh_token"]
+
+    latest = original
+    for _ in range(101):
+        r = refresh_with(client, latest)
+        assert r.status_code == 200, r.text
+        latest = r.json()["refresh_token"]
+
+    assert client.post("/auth/logout", json={"refresh_token": original}).status_code == 200
+
+    # 다른 로그인(기기)은 그대로 (먼저 확인: 아래에서 폐기된 토큰을 다시 쓰면 재사용 감지로 전부 폐기되므로)
+    assert refresh_with(client, other_device).status_code == 200
+    # 같은 로그인의 최신 토큰은 폐기됨
+    assert refresh_with(client, latest).status_code == 401
+
+
+def test_rotation_keeps_family_and_new_login_gets_new_family(client, db_session):
+    first = signup(client)["refresh_token"]
+    rotated = refresh_with(client, first).json()["refresh_token"]
+    second_login = signin(client)["refresh_token"]
+
+    def family(raw):
+        return db_session.query(RefreshToken).filter(
+            RefreshToken.token_hash == hashlib.sha256(raw.encode()).hexdigest()
+        ).one().family_id
+
+    assert family(first) == family(rotated)
+    assert family(second_login) != family(first)
+
+
 # ---------------- 비밀번호 변경·탈퇴 ----------------
 
 def test_password_change_revokes_all_refresh_tokens(client):
@@ -236,36 +269,38 @@ def test_account_delete_invalidates_refresh_tokens(client, db_session):
     assert db_session.query(RefreshToken).count() == 0
 
 
-# ---------------- 구버전 앱 호환 ----------------
+# ---------------- Bearer만으로 갱신하던 옛 방식은 없앰 (11/29 진우 결정) ----------------
 
-@pytest.mark.parametrize("kwargs", [{}, {"json": {}}, {"json": {"refresh_token": None}}])
-def test_legacy_refresh_with_bearer_only(client, kwargs):
+@pytest.mark.parametrize("kwargs", [{}, {"json": {}}, {"json": {"refresh_token": None}}, {"json": {"refresh_token": ""}}])
+def test_refresh_with_valid_bearer_but_no_refresh_token_is_401(client, kwargs):
+    """유효한 액세스 토큰이 있어도 리프레시 토큰 없이는 갱신할 수 없다 (리프레시 토큰 폐기를 우회하지 못하게)."""
     access = signup(client)["access_token"]
+    assert client.post("/auth/refresh", headers=bearer(access), **kwargs).status_code == 401
 
-    r = client.post("/auth/refresh", headers=bearer(access), **kwargs)
+
+def test_bearer_cannot_renew_after_logout_or_password_change(client):
+    body = signup(client)
+    client.post("/auth/logout", json={"refresh_token": body["refresh_token"]})
+    assert client.post("/auth/refresh", headers=bearer(body["access_token"])).status_code == 401
+
+    r = client.post(
+        "/users/me/password",
+        json={"current_password": PASSWORD, "new_password": NEW_PASSWORD},
+        headers=bearer(body["access_token"]),
+    )
     assert r.status_code == 200, r.text
-    body = r.json()
-    assert body["token_type"] == "bearer"
-    assert body["refresh_token"] is None
-    assert_access_works(client, body["access_token"])
-    # 30분 고정이 아니라 로그인과 같은 설정값(기본 24시간)
-    assert access_lifetime_minutes(body["access_token"]) > 1430
+    assert client.post("/auth/refresh", headers=bearer(body["access_token"])).status_code == 401
 
 
-def test_legacy_refresh_without_any_token_is_401(client):
+def test_old_app_can_still_sign_in_and_use_api(client):
+    """옛 앱은 refresh_token을 무시하고 access_token만 쓴다. 로그인·API 사용은 그대로 된다."""
     signup(client)
-    assert client.post("/auth/refresh").status_code == 401
+    r = client.post("/auth/signin", data={"username": EMAIL, "password": PASSWORD})
+    assert r.status_code == 200
+    assert_access_works(client, r.json()["access_token"])
 
 
-def test_legacy_refresh_with_expired_bearer_is_401(client, db_session):
-    signup(client)
-    user_id = db_session.execute(text("SELECT id FROM users")).scalar()
-    expired = create_access_token({"sub": str(user_id)}, expires_delta=timedelta(seconds=-10))
-
-    assert client.post("/auth/refresh", headers=bearer(expired)).status_code == 401
-
-
-def test_refresh_token_body_wins_over_expired_bearer(client, db_session):
+def test_refresh_token_body_works_with_expired_bearer(client, db_session):
     """새 앱: 액세스 토큰이 만료된 상태에서 리프레시 토큰으로 갱신"""
     raw = signup(client)["refresh_token"]
     user_id = db_session.execute(text("SELECT id FROM users")).scalar()
