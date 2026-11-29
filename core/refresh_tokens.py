@@ -3,9 +3,11 @@
 
 - 토큰은 JWT가 아닌 무작위 문자열(secrets.token_urlsafe(32))이다.
 - DB에는 SHA-256 해시만 저장한다. 원문은 발급 응답에서 한 번만 내려간다.
-- 로그인(가입) 한 번에서 회전으로 이어진 토큰들은 같은 family_id를 가진다. 로그아웃은 그 묶음 전체를 폐기한다.
+- 로그인(가입) 한 번에서 회전으로 이어진 토큰들은 같은 family_id를 가진다.
+  로그아웃과 재사용 감지는 그 묶음만 폐기하고, 비밀번호 변경·탈퇴는 그 사용자의 모든 묶음을 폐기한다.
+  (재사용 감지 때 사용자 전체를 폐기하면, 옛 토큰 하나로 비밀번호 변경 뒤의 새 로그인까지 반복해서 끊을 수 있다)
 - 함수는 commit하지 않는다. 호출한 쪽에서 commit한다.
-  (단, 탈취 의심으로 전부 폐기하는 경우는 401을 던지기 전에 직접 commit한다)
+  (단, 탈취 의심으로 묶음을 폐기하는 경우는 401을 던지기 전에 직접 commit한다)
 - 회전·전부 폐기·로그아웃(그리고 로그인)은 users 행을 FOR UPDATE로 잠가 사용자 단위로 직렬화한다.
   그렇지 않으면 갱신과 로그아웃(또는 비밀번호 변경)이 겹칠 때 회전으로 새로 만든 토큰이 폐기를 피해 살아남는다.
 """
@@ -63,6 +65,19 @@ def _new_row(db: Session, user_id: int, family_id: Optional[str] = None) -> Tupl
   return raw, row
 
 
+def _revoke_family(db: Session, user_id: int, family_id: str) -> int:
+  """한 로그인 묶음의 살아 있는 토큰을 폐기한다. 호출 전에 _lock_user로 잠가 둘 것 (commit은 호출한 쪽)."""
+  return (
+    db.query(RefreshToken)
+    .filter(
+      RefreshToken.user_id == user_id,
+      RefreshToken.family_id == family_id,
+      RefreshToken.revoked_at.is_(None),
+    )
+    .update({RefreshToken.revoked_at: _now()}, synchronize_session=False)
+  )
+
+
 def issue_refresh_token(db: Session, user_id: int) -> str:
   """새 로그인용 리프레시 토큰(새 묶음)을 만들고 원문을 돌려준다 (commit은 호출한 쪽)."""
   raw, _ = _new_row(db, user_id)
@@ -84,7 +99,7 @@ def rotate_refresh_token(db: Session, raw: str) -> Tuple[int, str]:
   리프레시 토큰을 검증하고 같은 묶음의 새 토큰으로 바꾼다. (user_id, 새 원문)을 돌려준다 (commit은 호출한 쪽).
 
   - 없음·해시 불일치·만료 → 401
-  - 만료 전인데 이미 폐기된 토큰 → 그 사용자 토큰 전부 폐기(commit) 후 401
+  - 만료 전인데 이미 폐기된 토큰 → 그 묶음(같은 로그인) 전부 폐기(commit) 후 401. 다른 로그인은 건드리지 않는다
   """
   found = _find_by_raw(db, raw)
   if found is None:
@@ -96,14 +111,15 @@ def rotate_refresh_token(db: Session, raw: str) -> Tuple[int, str]:
   if row is None:  # 그 사이 탈퇴로 삭제됨
     raise _unauthorized()
 
-  # 만료 검사를 재사용 검사보다 먼저 한다. 만료된 옛 토큰은 그냥 401로 끝내고 전부 폐기를 일으키지 않는다.
+  # 만료 검사를 재사용 검사보다 먼저 한다. 만료된 옛 토큰은 그냥 401로 끝내고 묶음 폐기를 일으키지 않는다.
   # (순서가 반대면 만료된 옛 토큰 하나로 비밀번호 변경·재로그인 뒤의 새 토큰까지 언제든 끊을 수 있다)
   if row.expires_at <= _now():
     raise _unauthorized()
 
   if row.revoked_at is not None:
-    # 아직 만료 전인 폐기된 토큰의 재사용 = 탈취 의심. 그 사용자의 살아 있는 토큰을 모두 끊는다.
-    revoke_all_refresh_tokens(db, row.user_id)
+    # 아직 만료 전인 폐기된 토큰의 재사용 = 탈취 의심. 누가 진짜인지 모르므로 그 로그인 묶음을 통째로 끊는다.
+    # 이미 폐기된 옛 묶음이면 바뀌는 것이 없다 → 비밀번호 변경 뒤 새 로그인(새 묶음)은 영향받지 않는다.
+    _revoke_family(db, row.user_id, row.family_id)
     db.commit()
     raise _unauthorized()
 
@@ -125,12 +141,4 @@ def revoke_refresh_token(db: Session, raw: str) -> None:
     return
 
   _lock_user(db, found.user_id)
-  (
-    db.query(RefreshToken)
-    .filter(
-      RefreshToken.user_id == found.user_id,
-      RefreshToken.family_id == found.family_id,
-      RefreshToken.revoked_at.is_(None),
-    )
-    .update({RefreshToken.revoked_at: _now()}, synchronize_session=False)
-  )
+  _revoke_family(db, found.user_id, found.family_id)

@@ -3,7 +3,7 @@
 
 - 가입·로그인 → access_token + refresh_token
 - /auth/refresh: refresh_token 바디 → 회전. Bearer만으로 갱신하던 옛 방식은 없앰(401)
-- 폐기된 리프레시 재사용 → 401 + 그 사용자 리프레시 전부 폐기
+- 폐기된 리프레시 재사용 → 401 + 그 로그인 묶음(family) 폐기, 다른 로그인은 유지
 - 만료·로그아웃·비밀번호 변경·탈퇴 후 리프레시 401, 로그아웃은 같은 로그인 묶음(family) 전체 폐기
 - 액세스 토큰 유효시간 기본 24시간, DB에는 리프레시 토큰 해시만 저장
 """
@@ -97,7 +97,7 @@ def test_refresh_rotates_and_returns_new_pair(client):
     assert refresh_with(client, body["refresh_token"]).status_code == 200
 
 
-def test_reused_refresh_token_revokes_all_tokens_of_user(client):
+def test_reused_refresh_token_revokes_its_login_family_only(client):
     old = signup(client)["refresh_token"]
     other_device = signin(client)["refresh_token"]
 
@@ -107,9 +107,34 @@ def test_reused_refresh_token_revokes_all_tokens_of_user(client):
     r = refresh_with(client, old)
     assert r.status_code == 401
 
-    # 그 사용자의 리프레시 토큰은 전부 폐기됨
+    # 같은 로그인 묶음은 전부 폐기 (탈취한 쪽·원래 쪽 모두)
     assert refresh_with(client, rotated).status_code == 401
-    assert refresh_with(client, other_device).status_code == 401
+    # 다른 로그인(기기)은 그대로
+    assert refresh_with(client, other_device).status_code == 200
+
+
+def test_replaying_old_token_cannot_kill_sessions_after_password_change(client):
+    """옛 토큰을 가진 사람이 비밀번호 변경·재로그인 뒤의 새 로그인을 반복해서 끊을 수 없다."""
+    first = signup(client)
+    stolen = first["refresh_token"]
+    current = refresh_with(client, stolen).json()["refresh_token"]  # stolen은 회전으로 폐기됨 (만료 전)
+
+    r = client.post(
+        "/users/me/password",
+        json={"current_password": PASSWORD, "new_password": NEW_PASSWORD},
+        headers=bearer(first["access_token"]),
+    )
+    assert r.status_code == 200, r.text
+    assert refresh_with(client, current).status_code == 401
+
+    fresh = signin(client, NEW_PASSWORD)["refresh_token"]
+
+    for _ in range(3):
+        assert refresh_with(client, stolen).status_code == 401
+
+    r = refresh_with(client, fresh)
+    assert r.status_code == 200, r.text
+    assert refresh_with(client, r.json()["refresh_token"]).status_code == 200
 
 
 def test_reuse_does_not_affect_other_users(client):
@@ -218,10 +243,10 @@ def test_logout_with_stale_token_revokes_latest_of_same_login(client):
 
     assert client.post("/auth/logout", json={"refresh_token": original}).status_code == 200
 
-    # 다른 로그인(기기)은 그대로 (먼저 확인: 아래에서 폐기된 토큰을 다시 쓰면 재사용 감지로 전부 폐기되므로)
-    assert refresh_with(client, other_device).status_code == 200
     # 같은 로그인의 최신 토큰은 폐기됨
     assert refresh_with(client, latest).status_code == 401
+    # 다른 로그인(기기)은 그대로
+    assert refresh_with(client, other_device).status_code == 200
 
 
 def test_rotation_keeps_family_and_new_login_gets_new_family(client, db_session):
