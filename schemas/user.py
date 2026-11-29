@@ -94,4 +94,12 @@ class UserRead(BaseModel):
 class Token(BaseModel):
     access_token: str
     token_type: str
+    # 가입·로그인·리프레시 토큰 갱신 때만 채워진다.
+    # 구버전 방식 갱신(Bearer만 보내는 /auth/refresh)에서는 None.
+    refresh_token: Optional[str] = None
+
+
+class RefreshTokenBody(BaseModel):
+    """/auth/refresh, /auth/logout 요청 바디. 구버전 앱은 바디를 보내지 않으므로 전부 선택."""
+    refresh_token: Optional[str] = None
   

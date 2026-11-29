@@ -1,13 +1,14 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Body, Depends, HTTPException
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy.orm import Session
 from models.user import User
 from schemas.user import UserCreate
 from database.session import get_db
-from core.security import verify_and_update_password, create_access_token, hash_password, decode_access_token
-from schemas.user import Token
-from dependencies import get_current_user
-from datetime import datetime, timedelta, timezone
+from core.security import verify_and_update_password, create_access_token, hash_password
+from core.refresh_tokens import issue_refresh_token, rotate_refresh_token, revoke_refresh_token
+from schemas.user import Token, RefreshTokenBody
+from dependencies import optional_oauth2_scheme, user_from_access_token
+from datetime import datetime, timezone
 from typing import Optional
 
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -30,16 +31,13 @@ def create_user(user: UserCreate, db: Session = Depends(get_db)):
      agreed_at=datetime.now(timezone.utc),
   )
   db.add(new_user)
+  db.flush()  # new_user.id 확보
+
+  # 회원가입 후 바로 로그인 상태: 액세스 토큰 + 리프레시 토큰 발급
+  refresh = issue_refresh_token(db, new_user.id)
   db.commit()
-  db.refresh(new_user)
 
-  # 회원가입 후 access_token 발급
-  token = create_access_token(
-        data={"sub": str(new_user.id)},
-        expires_delta=timedelta(hours=24)  # 24시간으로 통일
-  )
-
-  return {"access_token": token, "token_type": "bearer"}
+  return _token_response(new_user.id, refresh)
 
 @router.post("/signin", response_model=Token)
 def login(form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
@@ -54,26 +52,47 @@ def login(form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depend
     # 기존 bcrypt 해시(또는 옛 파라미터의 Argon2 해시)면 로그인 성공 시 Argon2id로 다시 저장
     if updated_hash:
         user.password = updated_hash
-        db.commit()
 
-    # 로그인 성공 시 새 토큰 발급 (24시간으로 늘림)
-    token = create_access_token(
-        data={"sub": str(user.id)},
-        expires_delta=timedelta(hours=24)  # 24시간으로 설정
-    )
-    return {"access_token": token, "token_type": "bearer"}
+    refresh = issue_refresh_token(db, user.id)
+    db.commit()
+    return _token_response(user.id, refresh)
 
 @router.post("/refresh", response_model=Token)
-def refresh_token(current_user: User = Depends(get_current_user)):
-    """토큰 갱신 엔드포인트 - 현재 유효한 토큰으로 새 토큰 발급"""
-    # 현재 사용자 정보로 새 토큰 발급
-    new_token = create_access_token(
-        data={"sub": str(current_user.id)},
-        expires_delta=timedelta(minutes=30)
-    )
-    return {"access_token": new_token, "token_type": "bearer"}
+def refresh_token(
+    body: Optional[RefreshTokenBody] = Body(None),
+    bearer: Optional[str] = Depends(optional_oauth2_scheme),
+    db: Session = Depends(get_db),
+):
+    """
+    토큰 갱신.
+
+    - 새 방식: 바디에 refresh_token → 검증 후 회전, 새 액세스 + 새 리프레시 토큰 반환
+    - 구버전 앱 호환: 바디 없이 유효한 Bearer 액세스 토큰 → 새 액세스 토큰만 반환
+    """
+    if body is not None and body.refresh_token:
+        user_id, new_refresh = rotate_refresh_token(db, body.refresh_token)
+        db.commit()
+        return _token_response(user_id, new_refresh)
+
+    if not bearer:
+        raise HTTPException(status_code=401, detail="토큰이 유효하지 않거나 만료되었습니다.")
+    current_user = user_from_access_token(bearer, db)
+    return _token_response(current_user.id, None)
+
 
 @router.post("/logout")
-def logout(current_user: User = Depends(get_current_user)):
-    """로그아웃 엔드포인트 - 클라이언트에서 토큰 삭제하도록 안내"""
+def logout(body: Optional[RefreshTokenBody] = Body(None), db: Session = Depends(get_db)):
+    """
+    로그아웃 - 바디의 리프레시 토큰을 서버에서 폐기한다.
+    토큰이 없거나 이미 폐기됐어도 200 (멱등). 액세스 토큰이 만료된 상태에서도 로그아웃할 수 있게 인증을 요구하지 않는다.
+    """
+    if body is not None and body.refresh_token:
+        revoke_refresh_token(db, body.refresh_token)
+        db.commit()
     return {"message": "로그아웃되었습니다. 클라이언트에서 토큰을 삭제해주세요."}
+
+
+def _token_response(user_id: int, refresh: Optional[str]) -> dict:
+    # 액세스 토큰 유효시간은 ACCESS_TOKEN_EXPIRE_MINUTES(기본 1440분 = 24시간)를 따른다
+    access = create_access_token(data={"sub": str(user_id)})
+    return {"access_token": access, "token_type": "bearer", "refresh_token": refresh}
