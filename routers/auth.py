@@ -41,7 +41,9 @@ def create_user(user: UserCreate, db: Session = Depends(get_db)):
 
 @router.post("/signin", response_model=Token)
 def login(form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
-    user = db.query(User).filter(User.email == form_data.username).first()
+    # users 행을 잠가 비밀번호 확인 → 리프레시 토큰 발급 → commit까지를 비밀번호 변경·전부 폐기와 직렬화한다.
+    # (잠그지 않으면 비밀번호 변경과 겹친 로그인이 옛 비밀번호로 토큰을 받아 폐기를 피할 수 있다)
+    user = db.query(User).filter(User.email == form_data.username).with_for_update().first()
     if not user:
         raise HTTPException(status_code=401, detail="잘못된 이메일 또는 비밀번호")
 

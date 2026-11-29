@@ -76,3 +76,34 @@ def test_revoke_all_during_rotation_revokes_replacement(client, db_session):
 
   r = client.post("/auth/refresh", json={"refresh_token": new_raw})
   assert r.status_code == 401
+
+
+def test_signin_during_password_change_cannot_escape_revocation(client):
+  """비밀번호 변경 트랜잭션이 진행 중일 때 옛 비밀번호로 로그인하면, 변경이 끝난 뒤 판단되어 401이어야 한다."""
+  from core.security import hash_password
+  from models.user import User
+
+  _signup_refresh(client)
+  session_a = TestingSessionLocal()
+  result = {}
+  try:
+    # A: 비밀번호 변경과 같은 순서 (새 해시 설정 → 전부 폐기[users 잠금]) 후 커밋하지 않고 대기
+    user = session_a.query(User).filter(User.email == "race@example.com").one()
+    user.password = hash_password("newpass4567")
+    revoke_all_refresh_tokens(session_a, user.id)
+
+    def run_b():
+      result["r"] = client.post("/auth/signin", data={"username": "race@example.com", "password": "goodpass123"})
+
+    t = threading.Thread(target=run_b)
+    t.start()
+    t.join(BLOCK_CHECK_SECONDS)
+    assert t.is_alive(), "로그인이 비밀번호 변경의 잠금을 기다리지 않았다"
+
+    session_a.commit()
+    t.join(10)
+    assert not t.is_alive()
+  finally:
+    session_a.close()
+
+  assert result["r"].status_code == 401
