@@ -4,7 +4,7 @@ from pwdlib.hashers.argon2 import Argon2Hasher
 from pwdlib.hashers.bcrypt import BcryptHasher
 from jose import JWTError, jwt
 from jose.exceptions import ExpiredSignatureError
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, Tuple
 from core.config import SECRET_KEY, ALGORITHM, ACCESS_TOKEN_EXPIRE_MINUTES
 
@@ -54,7 +54,9 @@ def verify_and_update_password(plain: str, hashed: str) -> Tuple[bool, Optional[
 # JWT 생성
 def create_access_token(data: Dict, expires_delta: timedelta = None):
     to_encode = data.copy()
-    expire_dt = datetime.utcnow() + (expires_delta or timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES))
+    # aware(UTC) 시각을 써야 한다. naive utcnow()에 .timestamp()를 쓰면 서버 시간대만큼 만료가 어긋난다
+    # (예: KST 서버에서 24시간 토큰이 15시간이 됨)
+    expire_dt = datetime.now(timezone.utc) + (expires_delta or timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES))
     # exp를 Unix 타임스탬프(정수)로 저장하여 역직렬화 차이를 방지
     to_encode.update({"exp": int(expire_dt.timestamp())})
     return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)

@@ -103,7 +103,7 @@ def test_signup_stores_argon2id_hash_and_consent(client, db_session):
     )
 
     assert r.status_code == 200, r.text
-    assert set(r.json().keys()) == {"access_token", "token_type"}
+    assert set(r.json().keys()) == {"access_token", "token_type", "refresh_token"}  # 23a: refresh_token 추가
 
     user = stored_user(db_session)
     assert user.password.startswith("$argon2id$")
