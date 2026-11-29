@@ -5,6 +5,8 @@
 - DB에는 SHA-256 해시만 저장한다. 원문은 발급 응답에서 한 번만 내려간다.
 - 함수는 commit하지 않는다. 호출한 쪽에서 commit한다.
   (단, 탈취 의심으로 전부 폐기하는 경우는 401을 던지기 전에 직접 commit한다)
+- 회전·전부 폐기·로그아웃은 users 행을 FOR UPDATE로 잠가 사용자 단위로 직렬화한다.
+  그렇지 않으면 갱신과 로그아웃(또는 비밀번호 변경)이 겹칠 때 회전으로 새로 만든 토큰이 폐기를 피해 살아남는다.
 """
 import hashlib
 import secrets
@@ -16,8 +18,11 @@ from sqlalchemy.orm import Session
 
 from core.config import REFRESH_TOKEN_EXPIRE_DAYS
 from models.refresh_token import RefreshToken
+from models.user import User
 
 INVALID_REFRESH_TOKEN = "리프레시 토큰이 유효하지 않거나 만료되었습니다."
+# 로그아웃 때 회전 체인을 따라가는 최대 횟수 (비정상 데이터로 무한 반복하지 않게)
+_MAX_CHAIN = 100
 
 
 def _now() -> datetime:
@@ -30,6 +35,20 @@ def hash_refresh_token(raw: str) -> str:
 
 def _unauthorized() -> HTTPException:
   return HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=INVALID_REFRESH_TOKEN)
+
+
+def _lock_user(db: Session, user_id: int) -> None:
+  """그 사용자의 리프레시 토큰 변경을 직렬화한다. 트랜잭션이 끝날 때(commit/rollback) 풀린다."""
+  db.query(User.id).filter(User.id == user_id).with_for_update().first()
+
+
+def _find_by_raw(db: Session, raw: str):
+  return db.query(RefreshToken).filter(RefreshToken.token_hash == hash_refresh_token(raw)).first()
+
+
+def _reload(db: Session, row_id: int):
+  # 잠금을 얻은 뒤 다른 트랜잭션이 커밋한 최신 값을 읽는다
+  return db.query(RefreshToken).filter(RefreshToken.id == row_id).populate_existing().first()
 
 
 def _new_row(db: Session, user_id: int) -> Tuple[str, RefreshToken]:
@@ -51,6 +70,7 @@ def issue_refresh_token(db: Session, user_id: int) -> str:
 
 def revoke_all_refresh_tokens(db: Session, user_id: int) -> int:
   """그 사용자의 아직 폐기되지 않은 리프레시 토큰을 전부 폐기한다 (commit은 호출한 쪽)."""
+  _lock_user(db, user_id)
   return (
     db.query(RefreshToken)
     .filter(RefreshToken.user_id == user_id, RefreshToken.revoked_at.is_(None))
@@ -65,14 +85,14 @@ def rotate_refresh_token(db: Session, raw: str) -> Tuple[int, str]:
   - 없음·해시 불일치·만료 → 401
   - 이미 폐기된 토큰 → 그 사용자 토큰 전부 폐기(commit) 후 401
   """
-  # 같은 토큰으로 동시에 갱신해도 둘 다 성공하지 않도록 행을 잠근다.
-  row = (
-    db.query(RefreshToken)
-    .filter(RefreshToken.token_hash == hash_refresh_token(raw))
-    .with_for_update()
-    .first()
-  )
-  if row is None:
+  found = _find_by_raw(db, raw)
+  if found is None:
+    raise _unauthorized()
+
+  # 같은 토큰으로 동시에 갱신하거나 로그아웃·전부 폐기와 겹쳐도 한 번에 하나만 진행되게 잠근 뒤 다시 읽는다.
+  _lock_user(db, found.user_id)
+  row = _reload(db, found.id)
+  if row is None:  # 그 사이 탈퇴로 삭제됨
     raise _unauthorized()
 
   if row.revoked_at is not None:
@@ -92,11 +112,24 @@ def rotate_refresh_token(db: Session, raw: str) -> Tuple[int, str]:
 
 
 def revoke_refresh_token(db: Session, raw: str) -> None:
-  """리프레시 토큰 하나를 폐기한다. 없거나 이미 폐기돼도 조용히 넘어간다(멱등, commit은 호출한 쪽)."""
-  row = (
-    db.query(RefreshToken)
-    .filter(RefreshToken.token_hash == hash_refresh_token(raw))
-    .first()
-  )
-  if row is not None and row.revoked_at is None:
-    row.revoked_at = _now()
+  """
+  로그아웃: 이 기기의 리프레시 토큰을 폐기한다. 없거나 이미 폐기돼도 조용히 넘어간다(멱등, commit은 호출한 쪽).
+
+  보낸 토큰이 이미 회전된 상태(로그아웃과 갱신이 겹침 등)면 회전 체인을 따라가 이 기기의 최신 토큰을 폐기한다.
+  다른 기기의 토큰은 건드리지 않는다.
+  """
+  found = _find_by_raw(db, raw)
+  if found is None:
+    return
+
+  _lock_user(db, found.user_id)
+  row = _reload(db, found.id)
+  for _ in range(_MAX_CHAIN):
+    if row is None:
+      return
+    if row.revoked_at is None:
+      row.revoked_at = _now()
+      return
+    if row.replaced_by is None:
+      return
+    row = _reload(db, row.replaced_by)
