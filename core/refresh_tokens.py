@@ -95,13 +95,15 @@ def rotate_refresh_token(db: Session, raw: str) -> Tuple[int, str]:
   if row is None:  # 그 사이 탈퇴로 삭제됨
     raise _unauthorized()
 
-  if row.revoked_at is not None:
-    # 폐기된 토큰의 재사용 = 탈취 의심. 그 사용자의 살아 있는 토큰을 모두 끊는다.
-    revoke_all_refresh_tokens(db, row.user_id)
-    db.commit()
+  # 만료 검사를 재사용 검사보다 먼저 한다. 만료된 옛 토큰은 그냥 401로 끝내고 전부 폐기를 일으키지 않는다.
+  # (순서가 반대면 만료된 옛 토큰 하나로 비밀번호 변경·재로그인 뒤의 새 토큰까지 언제든 끊을 수 있다)
+  if row.expires_at <= _now():
     raise _unauthorized()
 
-  if row.expires_at <= _now():
+  if row.revoked_at is not None:
+    # 아직 만료 전인 폐기된 토큰의 재사용 = 탈취 의심. 그 사용자의 살아 있는 토큰을 모두 끊는다.
+    revoke_all_refresh_tokens(db, row.user_id)
+    db.commit()
     raise _unauthorized()
 
   new_raw, new_row = _new_row(db, row.user_id)

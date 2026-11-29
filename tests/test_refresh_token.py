@@ -123,6 +123,27 @@ def test_reuse_does_not_affect_other_users(client):
     assert refresh_with(client, other_user_refresh).status_code == 200
 
 
+def test_expired_revoked_token_replay_does_not_revoke_new_sessions(client, db_session):
+    """만료된 옛 토큰(회전으로 폐기됨)을 다시 보내도 401만 주고, 그 뒤 새로 받은 토큰은 끊지 않는다."""
+    old = signup(client)["refresh_token"]
+    rotated = refresh_with(client, old).json()["refresh_token"]  # old는 회전으로 폐기됨
+
+    row = db_session.query(RefreshToken).filter(
+        RefreshToken.token_hash == hashlib.sha256(old.encode()).hexdigest()
+    ).one()
+    assert row.revoked_at is not None
+    row.expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+    db_session.commit()
+
+    fresh = signin(client)["refresh_token"]  # 예: 비밀번호 변경 뒤 다시 로그인
+
+    for _ in range(2):  # 여러 번 보내도 같음
+        assert refresh_with(client, old).status_code == 401
+
+    assert refresh_with(client, fresh).status_code == 200
+    assert refresh_with(client, rotated).status_code == 200
+
+
 # ---------------- 실패 ----------------
 
 def test_unknown_refresh_token_is_401(client):
