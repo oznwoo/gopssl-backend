@@ -89,9 +89,10 @@ OpenAPI에 드러나지 않는 것(상태 코드, 테넌트 규칙, 부수 효�
 ```text
 UserCreate  { name: str, email: EmailStr, password: str,
               store_name?: str, address?: str, address_detail?: str, zip_code?: str,
-              terms_version: str(1~50), privacy_version: str(1~50),
+              terms_version?: str, privacy_version?: str,
               agree_terms: bool, agree_privacy: bool, agree_over_14: bool }
               ※ name·email·password와 동의 기록(terms_version·privacy_version·agreed_at)만 저장된다 (KI-6)
+              ※ terms_version·privacy_version은 받기만 하고 저장에 쓰지 않는다. 저장값은 서버의 현재 버전(core/legal.py) (#21)
               ※ password: 8~64자, 영문·숫자 각 1개 이상. agree_* 는 셋 다 true여야 한다 (16b)
 Token       { access_token: str, token_type: "bearer" }
 ```

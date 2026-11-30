@@ -1,5 +1,5 @@
 import re
-from pydantic import BaseModel, EmailStr, Field, field_validator
+from pydantic import BaseModel, EmailStr, field_validator
 from typing import Optional
 from datetime import datetime
 
@@ -31,8 +31,10 @@ class UserCreate(BaseModel):
   zip_code: Optional[str] = None
 
   # 약관·개인정보 처리방침 동의 (만 14세 이상 확인 포함). 셋 다 true여야 가입 가능
-  terms_version: str = Field(min_length=1, max_length=50)
-  privacy_version: str = Field(min_length=1, max_length=50)
+  # 버전 두 필드는 배포된 v3 앱이 보내므로 받기만 하고 저장에 쓰지 않는다.
+  # 저장되는 버전은 서버가 정한 현재 버전(core/legal.py)이다 (이슈 #21). 앱에서 빼도 가입된다.
+  terms_version: Optional[str] = None
+  privacy_version: Optional[str] = None
   agree_terms: bool
   agree_privacy: bool
   agree_over_14: bool

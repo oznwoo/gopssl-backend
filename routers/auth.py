@@ -5,6 +5,7 @@ from models.user import User
 from schemas.user import UserCreate
 from database.session import get_db
 from core.security import verify_and_update_password, create_access_token, hash_password
+from core.legal import TERMS_VERSION, PRIVACY_VERSION
 from core.refresh_tokens import issue_refresh_token, rotate_refresh_token, revoke_refresh_token
 from schemas.user import Token, RefreshTokenBody
 from datetime import datetime, timezone
@@ -21,12 +22,13 @@ def create_user(user: UserCreate, db: Session = Depends(get_db)):
     raise HTTPException(status_code=400, detail="이미 가입된 이메일입니다.")
   
   # 동의 여부(agree_*)는 스키마에서 모두 true인지 검증됨 → 동의 시각·버전 기록
+  # 버전은 요청 값(user.terms_version 등)이 아니라 서버가 정한 현재 공개 버전을 저장한다 (이슈 #21)
   new_user = User(
      email=user.email,
      name=user.name,
      password=hash_password(user.password),
-     terms_version=user.terms_version,
-     privacy_version=user.privacy_version,
+     terms_version=TERMS_VERSION,
+     privacy_version=PRIVACY_VERSION,
      agreed_at=datetime.now(timezone.utc),
   )
   db.add(new_user)
