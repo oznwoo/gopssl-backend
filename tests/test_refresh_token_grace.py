@@ -1,12 +1,14 @@
 """회전 응답 유실 후 유예 재시도와 재사용 감지 (로컬 Postgres)."""
 import hashlib
+import re
+import secrets
 import threading
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
 from core.config import parse_reuse_grace_seconds
-from core.refresh_tokens import rotate_refresh_token
+from core.refresh_tokens import derive_rotated_refresh_token, rotate_refresh_token
 from models.refresh_token import RefreshToken
 from tests.conftest import TestingSessionLocal
 from tests.test_refresh_token import (
@@ -15,6 +17,7 @@ from tests.test_refresh_token import (
     assert_access_works,
     bearer,
     refresh_with,
+    signin,
     signup,
 )
 from tests.test_refresh_token_concurrency import BLOCK_CHECK_SECONDS
@@ -46,29 +49,90 @@ def _assert_family_revoked(db, raw):
     ).count() == 0
 
 
-def test_grace_retry_replaces_lost_response_and_discarded_token_revokes_family(client, db_session):
+def test_grace_retry_returns_same_token_without_creating_rows(client, db_session):
+    """23e: 유예 재시도는 응답 유실 때도 같은 R2를 반환하므로 폐기·추가 행이 없어야 한다."""
     r1 = signup(client)["refresh_token"]
     r2 = _rotate(client, r1)["refresh_token"]
     original_revoked_at = _row(db_session, r1).revoked_at
+    original_count = db_session.query(RefreshToken).count()
 
     body = _rotate(client, r1)
-    r3 = body["refresh_token"]
-    assert len({hashlib.sha256(raw.encode()).hexdigest() for raw in (r1, r2, r3)}) == 3
+    assert body["refresh_token"] == r2
     assert_access_works(client, body["access_token"])
+    assert db_session.query(RefreshToken).count() == original_count
 
     first = _row(db_session, r1)
-    discarded = _row(db_session, r2)
-    current = _row(db_session, r3)
-    assert first.family_id == discarded.family_id == current.family_id
+    current = _row(db_session, r2)
+    assert first.family_id == current.family_id
     assert first.replaced_by == current.id
     assert first.revoked_at == original_revoked_at
-    assert discarded.revoked_at is not None
-    assert discarded.replaced_by is None
     assert current.revoked_at is None
+    assert current.replaced_by is None
+    _rotate(client, r2)
 
-    assert refresh_with(client, r2).status_code == 401
+
+def test_out_of_order_retry_keeps_app_stored_refresh_token_valid(client):
+    """B 응답을 저장한 뒤 늦게 도착한 A 요청도 같은 토큰을 받아 로그아웃을 일으키지 않는다."""
+    r1 = signup(client)["refresh_token"]
+    # B(R1)가 먼저 도착해 회전하고 앱이 그 응답의 R2를 저장한다.
+    stored_r2 = _rotate(client, r1)["refresh_token"]
+    # 뒤늦게 도착한 A(R1)는 앱이 이미 저장한 토큰을 무효화하면 안 된다.
+    assert _rotate(client, r1)["refresh_token"] == stored_r2
+    body = _rotate(client, stored_r2)
+    assert_access_works(client, body["access_token"])
+    latest = _rotate(client, body["refresh_token"])
+    assert_access_works(client, latest["access_token"])
+
+
+def test_grace_retry_with_non_derived_successor_revokes_family(client, db_session):
+    """
+    대체 토큰이 계산 값이 아니면(이 방식 이전에 무작위로 만든 토큰) 유예 안이어도 재시도로 보지 않고
+    일반 재사용과 똑같이 묶음 폐기 + 401 (11/30 진우 결정: 23c 처리로 넘기는 분기 삭제).
+    """
+    r1 = signup(client)["refresh_token"]
+    r2 = _rotate(client, r1)["refresh_token"]
+    successor = _row(db_session, r2)
+    legacy_raw = secrets.token_urlsafe(32)
+    successor.token_hash = hashlib.sha256(legacy_raw.encode("utf-8")).hexdigest()
+    db_session.commit()
+    original_count = db_session.query(RefreshToken).count()
+
+    assert refresh_with(client, r1).status_code == 401
+    assert db_session.query(RefreshToken).count() == original_count  # 새로 발급하지 않음
     _assert_family_revoked(db_session, r1)
-    assert refresh_with(client, r3).status_code == 401
+    assert _row(db_session, legacy_raw).revoked_at is not None
+    assert refresh_with(client, legacy_raw).status_code == 401
+
+
+def test_rotated_token_is_deterministic_and_initial_tokens_are_random(client):
+    r1 = signup(client)["refresh_token"]
+    login_raw = signin(client)["refresh_token"]
+    expected = derive_rotated_refresh_token(r1)
+    assert derive_rotated_refresh_token(r1) == expected
+    assert derive_rotated_refresh_token(login_raw) != expected
+    assert len(expected) == 43
+    assert re.fullmatch(r"[A-Za-z0-9_-]{43}", expected) is not None
+    assert "=" not in expected
+    assert login_raw != expected
+    assert r1 != login_raw
+    assert _rotate(client, r1)["refresh_token"] == expected
+
+
+def test_rotation_and_grace_retry_store_only_sha256_hashes(client, db_session):
+    r1 = signup(client)["refresh_token"]
+    r2 = _rotate(client, r1)["refresh_token"]
+    assert _rotate(client, r1)["refresh_token"] == r2
+
+    first = _row(db_session, r1)
+    rows = db_session.query(RefreshToken).filter(
+        RefreshToken.user_id == first.user_id,
+        RefreshToken.family_id == first.family_id,
+    ).all()
+    assert len(rows) == 2
+    hashes = {row.token_hash for row in rows}
+    assert all(re.fullmatch(r"[0-9a-f]{64}", value) is not None for value in hashes)
+    assert all(raw not in hashes for raw in (r1, r2))
+    assert hashes == {hashlib.sha256(raw.encode("utf-8")).hexdigest() for raw in (r1, r2)}
 
 
 def test_grace_retry_token_can_rotate(client):
@@ -100,28 +164,26 @@ def test_retry_with_used_successor_revokes_family(client, db_session):
     assert refresh_with(client, r3).status_code == 401
 
 
-def test_repeated_retry_does_not_extend_original_grace(client, db_session):
+def test_repeated_retry_returns_same_token_without_extending_original_grace(client, db_session):
+    """23e: 반복 재시도도 같은 R2를 돌려주며 최초 회전 기준 유예를 연장하지 않는다."""
     r1 = signup(client)["refresh_token"]
-    _rotate(client, r1)
+    r2 = _rotate(client, r1)["refresh_token"]
     original_revoked_at = _row(db_session, r1).revoked_at
-    r3 = _rotate(client, r1)["refresh_token"]
-    r4 = _rotate(client, r1)["refresh_token"]
+    for _ in range(2):
+        assert _rotate(client, r1)["refresh_token"] == r2
+        assert _row(db_session, r1).revoked_at == original_revoked_at
 
     first = _row(db_session, r1)
-    discarded = _row(db_session, r3)
-    current = _row(db_session, r4)
-    assert first.revoked_at == original_revoked_at
+    current = _row(db_session, r2)
     assert first.replaced_by == current.id
-    assert first.family_id == discarded.family_id == current.family_id
-    assert discarded.revoked_at is not None
-    assert discarded.replaced_by is None
+    assert first.family_id == current.family_id
     assert current.revoked_at is None
 
     first.revoked_at = datetime.now(timezone.utc) - timedelta(seconds=61)
     db_session.commit()
     assert refresh_with(client, r1).status_code == 401
     _assert_family_revoked(db_session, r1)
-    assert refresh_with(client, r4).status_code == 401
+    assert refresh_with(client, r2).status_code == 401
 
 
 @pytest.mark.parametrize("logout_original", [False, True], ids=["logout-r2", "logout-r1"])
@@ -176,7 +238,8 @@ def test_expiration_precedes_revoked_token_reuse(client, db_session):
     _rotate(client, r2)
 
 
-def test_concurrent_same_token_retry_leaves_only_second_transaction_token(client, db_session):
+def test_concurrent_same_token_retry_returns_same_single_active_token(client, db_session):
+    """23e: 직렬화된 두 트랜잭션도 같은 R2를 반환하므로 첫 응답 토큰이 폐기되지 않는다."""
     r1 = signup(client)["refresh_token"]
     first = _row(db_session, r1)
     user_id, family_id = first.user_id, first.family_id
@@ -212,17 +275,19 @@ def test_concurrent_same_token_retry_leaves_only_second_transaction_token(client
         assert not errors, errors
         b_user_id, r3 = result["rotation"]
         assert b_user_id == user_id
+        assert r3 == r2
         active = db_session.query(RefreshToken).filter(
             RefreshToken.user_id == user_id,
             RefreshToken.family_id == family_id,
             RefreshToken.revoked_at.is_(None),
         ).all()
         assert len(active) == 1
-        assert active[0].token_hash == hashlib.sha256(r3.encode()).hexdigest()
+        assert active[0].token_hash == hashlib.sha256(r2.encode()).hexdigest()
         assert _row(db_session, r1).replaced_by == active[0].id
-        discarded = _row(db_session, r2)
-        assert discarded.revoked_at is not None
-        assert discarded.replaced_by is None
+        current = _row(db_session, r2)
+        assert current.id == active[0].id
+        assert current.revoked_at is None
+        assert current.replaced_by is None
     finally:
         # 도중 실패해도 A의 잠금을 먼저 풀어 B가 세션을 사용한 채 남지 않게 한다.
         session_a.rollback()
