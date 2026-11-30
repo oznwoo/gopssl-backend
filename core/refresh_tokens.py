@@ -10,7 +10,7 @@
 - 예외: 회전 직후 짧은 유예 시간(REFRESH_TOKEN_REUSE_GRACE_SECONDS, 기본 60초·최대 60초, 0이면 끔) 안에
   옛 토큰이 다시 오고, 그 토큰을 대체한 새 토큰이 아직 쓰이지 않았으면 갱신 응답이 유실·지연된 뒤의 재시도로 본다.
   이때는 같은 새 토큰을 다시 계산해 돌려준다(멱등). 요청 도착 순서와 상관없이 모두 같은 새 토큰을 받는다.
-  유예 시간은 처음 회전 시각 기준이다.
+  유예 시간은 처음 회전 시각 기준이다. 대체 토큰이 계산 값과 다르면 재시도로 보지 않고 재사용으로 처리한다.
 - 함수는 commit하지 않는다. 호출한 쪽에서 commit한다.
   (단, 탈취 의심으로 묶음을 폐기하는 경우는 401을 던지기 전에 직접 commit한다)
 - 회전·전부 폐기·로그아웃(그리고 로그인)은 users 행을 FOR UPDATE로 잠가 사용자 단위로 직렬화한다.
@@ -148,9 +148,9 @@ def rotate_refresh_token(db: Session, raw: str) -> Tuple[int, str]:
   - 없음·해시 불일치·만료 → 401
   - 만료 전인데 이미 폐기된 토큰
     - 회전 직후 유예 시간 안이고 대체한 새 토큰이 아직 안 쓰였으면 → 응답 유실·지연 후 재시도로 보고,
-      대체 토큰이 계산 값이면 같은 새 토큰을 다시 돌려준다(DB 변경 없음). 계산 값이 아니면(이전 방식으로 만든 토큰)
-      안 쓰인 새 토큰을 폐기한 뒤 같은 묶음의 새 토큰을 발급한다 (조건은 _unused_successor_within_grace)
-    - 그 밖에는 → 그 묶음(같은 로그인) 전부 폐기(commit) 후 401. 다른 로그인은 건드리지 않는다
+      대체 토큰이 계산 값이면 같은 새 토큰을 다시 돌려준다(DB 변경 없음) (조건은 _unused_successor_within_grace)
+    - 그 밖에는(대체 토큰이 계산 값이 아닌 경우 포함) → 그 묶음(같은 로그인) 전부 폐기(commit) 후 401.
+      다른 로그인은 건드리지 않는다
   """
   found = _find_by_raw(db, raw)
   if found is None:
@@ -176,15 +176,7 @@ def rotate_refresh_token(db: Session, raw: str) -> Tuple[int, str]:
       expected = derive_rotated_refresh_token(raw)
       if hmac.compare_digest(hash_refresh_token(expected), successor.token_hash):
         return row.user_id, expected
-
-      # 계산 값이 아닌 대체 토큰(이 방식 이전에 무작위로 만든 것)은 이전 처리 그대로:
-      # 받지 못한 새 토큰은 replaced_by 없이 폐기하고 같은 묶음에서 다시 발급한다.
-      # → 나중에 버린 토큰이 오면 재시도가 아니라 재사용으로 처리된다.
-      successor.revoked_at = _now()
-      new_raw, new_row = _new_row(db, row.user_id, family_id=row.family_id)
-      db.flush()
-      row.replaced_by = new_row.id
-      return row.user_id, new_raw
+      # 계산 값이 아닌 대체 토큰(이 방식 이전에 무작위로 만든 것)이면 재시도로 보지 않고 아래 재사용 처리로 간다.
 
     # 아직 만료 전인 폐기된 토큰의 재사용 = 탈취 의심. 누가 진짜인지 모르므로 그 로그인 묶음을 통째로 끊는다.
     # 이미 폐기된 옛 묶음이면 바뀌는 것이 없다 → 비밀번호 변경 뒤 새 로그인(새 묶음)은 영향받지 않는다.

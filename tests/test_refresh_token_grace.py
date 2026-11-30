@@ -84,32 +84,24 @@ def test_out_of_order_retry_keeps_app_stored_refresh_token_valid(client):
     assert_access_works(client, latest["access_token"])
 
 
-def test_grace_retry_replaces_legacy_random_successor(client, db_session):
-    """배포 전 무작위 대체 토큰은 23c 방식으로 폐기하고 같은 family에 새로 발급한다."""
+def test_grace_retry_with_non_derived_successor_revokes_family(client, db_session):
+    """
+    대체 토큰이 계산 값이 아니면(이 방식 이전에 무작위로 만든 토큰) 유예 안이어도 재시도로 보지 않고
+    일반 재사용과 똑같이 묶음 폐기 + 401 (11/30 진우 결정: 23c 처리로 넘기는 분기 삭제).
+    """
     r1 = signup(client)["refresh_token"]
     r2 = _rotate(client, r1)["refresh_token"]
-    first = _row(db_session, r1)
-    original_revoked_at = first.revoked_at
     successor = _row(db_session, r2)
     legacy_raw = secrets.token_urlsafe(32)
     successor.token_hash = hashlib.sha256(legacy_raw.encode("utf-8")).hexdigest()
     db_session.commit()
     original_count = db_session.query(RefreshToken).count()
 
-    new_raw = _rotate(client, r1)["refresh_token"]
-    assert new_raw != derive_rotated_refresh_token(r1)
-    assert db_session.query(RefreshToken).count() == original_count + 1
-    first = _row(db_session, r1)
-    discarded = _row(db_session, legacy_raw)
-    current = _row(db_session, new_raw)
-    assert discarded.revoked_at is not None
-    assert discarded.replaced_by is None
-    assert first.replaced_by == current.id
-    assert first.revoked_at == original_revoked_at
-    assert first.user_id == discarded.user_id == current.user_id
-    assert first.family_id == discarded.family_id == current.family_id
-    assert current.revoked_at is None
-    _rotate(client, new_raw)
+    assert refresh_with(client, r1).status_code == 401
+    assert db_session.query(RefreshToken).count() == original_count  # 새로 발급하지 않음
+    _assert_family_revoked(db_session, r1)
+    assert _row(db_session, legacy_raw).revoked_at is not None
+    assert refresh_with(client, legacy_raw).status_code == 401
 
 
 def test_rotated_token_is_deterministic_and_initial_tokens_are_random(client):
