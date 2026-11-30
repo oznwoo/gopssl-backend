@@ -4,6 +4,7 @@
 - 가입·로그인 → access_token + refresh_token
 - /auth/refresh: refresh_token 바디 → 회전. Bearer만으로 갱신하던 옛 방식은 없앰(401)
 - 폐기된 리프레시 재사용 → 401 + 그 로그인 묶음(family) 폐기, 다른 로그인은 유지
+  (회전 직후 유예 시간 안의 재시도는 예외 → tests/test_refresh_token_grace.py, 노션 23c)
 - 만료·로그아웃·비밀번호 변경·탈퇴 후 리프레시 401, 로그아웃은 같은 로그인 묶음(family) 전체 폐기
 - 액세스 토큰 유효시간 기본 24시간, DB에는 리프레시 토큰 해시만 저장
 """
@@ -102,13 +103,15 @@ def test_reused_refresh_token_revokes_its_login_family_only(client):
     other_device = signin(client)["refresh_token"]
 
     rotated = refresh_with(client, old).json()["refresh_token"]
+    # 새 토큰이 이미 쓰였다 → 앱이 응답을 받았다는 뜻 (23c: 안 쓰였으면 유예 시간 안 재시도로 본다)
+    latest = refresh_with(client, rotated).json()["refresh_token"]
 
     # 이미 회전으로 폐기된 토큰을 다시 씀 → 탈취 의심
     r = refresh_with(client, old)
     assert r.status_code == 401
 
     # 같은 로그인 묶음은 전부 폐기 (탈취한 쪽·원래 쪽 모두)
-    assert refresh_with(client, rotated).status_code == 401
+    assert refresh_with(client, latest).status_code == 401
     # 다른 로그인(기기)은 그대로
     assert refresh_with(client, other_device).status_code == 200
 
@@ -142,7 +145,8 @@ def test_reuse_does_not_affect_other_users(client):
     r = client.post("/auth/signup", json=signup_body("다른원장", "other@example.com", PASSWORD))
     other_user_refresh = r.json()["refresh_token"]
 
-    refresh_with(client, old)
+    rotated = refresh_with(client, old).json()["refresh_token"]
+    refresh_with(client, rotated)  # 새 토큰이 쓰인 뒤라 유예 재시도가 아님 (23c)
     assert refresh_with(client, old).status_code == 401  # 재사용
 
     assert refresh_with(client, other_user_refresh).status_code == 200
