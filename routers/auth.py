@@ -1,13 +1,14 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Body, Depends, HTTPException
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy.orm import Session
 from models.user import User
 from schemas.user import UserCreate
 from database.session import get_db
-from core.security import verify_and_update_password, create_access_token, hash_password, decode_access_token
-from schemas.user import Token
-from dependencies import get_current_user
-from datetime import datetime, timedelta, timezone
+from core.security import verify_and_update_password, create_access_token, hash_password
+from core.legal import TERMS_VERSION, PRIVACY_VERSION
+from core.refresh_tokens import issue_refresh_token, rotate_refresh_token, revoke_refresh_token
+from schemas.user import Token, RefreshTokenBody
+from datetime import datetime, timezone
 from typing import Optional
 
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -21,29 +22,29 @@ def create_user(user: UserCreate, db: Session = Depends(get_db)):
     raise HTTPException(status_code=400, detail="이미 가입된 이메일입니다.")
   
   # 동의 여부(agree_*)는 스키마에서 모두 true인지 검증됨 → 동의 시각·버전 기록
+  # 버전은 요청 값(user.terms_version 등)이 아니라 서버가 정한 현재 공개 버전을 저장한다 (이슈 #21)
   new_user = User(
      email=user.email,
      name=user.name,
      password=hash_password(user.password),
-     terms_version=user.terms_version,
-     privacy_version=user.privacy_version,
+     terms_version=TERMS_VERSION,
+     privacy_version=PRIVACY_VERSION,
      agreed_at=datetime.now(timezone.utc),
   )
   db.add(new_user)
+  db.flush()  # new_user.id 확보
+
+  # 회원가입 후 바로 로그인 상태: 액세스 토큰 + 리프레시 토큰 발급
+  refresh = issue_refresh_token(db, new_user.id)
   db.commit()
-  db.refresh(new_user)
 
-  # 회원가입 후 access_token 발급
-  token = create_access_token(
-        data={"sub": str(new_user.id)},
-        expires_delta=timedelta(hours=24)  # 24시간으로 통일
-  )
-
-  return {"access_token": token, "token_type": "bearer"}
+  return _token_response(new_user.id, refresh)
 
 @router.post("/signin", response_model=Token)
 def login(form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
-    user = db.query(User).filter(User.email == form_data.username).first()
+    # users 행을 잠가 비밀번호 확인 → 리프레시 토큰 발급 → commit까지를 비밀번호 변경·전부 폐기와 직렬화한다.
+    # (잠그지 않으면 비밀번호 변경과 겹친 로그인이 옛 비밀번호로 토큰을 받아 폐기를 피할 수 있다)
+    user = db.query(User).filter(User.email == form_data.username).with_for_update().first()
     if not user:
         raise HTTPException(status_code=401, detail="잘못된 이메일 또는 비밀번호")
 
@@ -54,26 +55,41 @@ def login(form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depend
     # 기존 bcrypt 해시(또는 옛 파라미터의 Argon2 해시)면 로그인 성공 시 Argon2id로 다시 저장
     if updated_hash:
         user.password = updated_hash
-        db.commit()
 
-    # 로그인 성공 시 새 토큰 발급 (24시간으로 늘림)
-    token = create_access_token(
-        data={"sub": str(user.id)},
-        expires_delta=timedelta(hours=24)  # 24시간으로 설정
-    )
-    return {"access_token": token, "token_type": "bearer"}
+    refresh = issue_refresh_token(db, user.id)
+    db.commit()
+    return _token_response(user.id, refresh)
 
 @router.post("/refresh", response_model=Token)
-def refresh_token(current_user: User = Depends(get_current_user)):
-    """토큰 갱신 엔드포인트 - 현재 유효한 토큰으로 새 토큰 발급"""
-    # 현재 사용자 정보로 새 토큰 발급
-    new_token = create_access_token(
-        data={"sub": str(current_user.id)},
-        expires_delta=timedelta(minutes=30)
-    )
-    return {"access_token": new_token, "token_type": "bearer"}
+def refresh_token(body: Optional[RefreshTokenBody] = Body(None), db: Session = Depends(get_db)):
+    """
+    토큰 갱신: 바디의 refresh_token을 검증해 회전하고 새 액세스 + 새 리프레시 토큰을 반환한다.
+
+    예전의 "Bearer 액세스 토큰만으로 갱신" 방식은 없앴다 (진우 결정, 11/29).
+    그 방식은 리프레시 토큰 폐기(로그아웃·비밀번호 변경)를 우회할 수 있었고, 배포된 앱은 만료된 뒤에만
+    갱신을 요청해서 그 방식으로는 어차피 항상 실패하고 있었다. 리프레시 토큰이 없으면 401.
+    """
+    if body is None or not body.refresh_token:
+        raise HTTPException(status_code=401, detail="리프레시 토큰이 유효하지 않거나 만료되었습니다.")
+
+    user_id, new_refresh = rotate_refresh_token(db, body.refresh_token)
+    db.commit()
+    return _token_response(user_id, new_refresh)
+
 
 @router.post("/logout")
-def logout(current_user: User = Depends(get_current_user)):
-    """로그아웃 엔드포인트 - 클라이언트에서 토큰 삭제하도록 안내"""
+def logout(body: Optional[RefreshTokenBody] = Body(None), db: Session = Depends(get_db)):
+    """
+    로그아웃 - 바디의 리프레시 토큰을 서버에서 폐기한다.
+    토큰이 없거나 이미 폐기됐어도 200 (멱등). 액세스 토큰이 만료된 상태에서도 로그아웃할 수 있게 인증을 요구하지 않는다.
+    """
+    if body is not None and body.refresh_token:
+        revoke_refresh_token(db, body.refresh_token)
+        db.commit()
     return {"message": "로그아웃되었습니다. 클라이언트에서 토큰을 삭제해주세요."}
+
+
+def _token_response(user_id: int, refresh: str) -> dict:
+    # 액세스 토큰 유효시간은 ACCESS_TOKEN_EXPIRE_MINUTES(기본 1440분 = 24시간)를 따른다
+    access = create_access_token(data={"sub": str(user_id)})
+    return {"access_token": access, "token_type": "bearer", "refresh_token": refresh}

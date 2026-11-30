@@ -2,7 +2,7 @@
 회원가입 정책 테스트 (티켓 16b).
 
 - 비밀번호 규칙: 8~64자, 영문·숫자 각각 1개 이상 (가입·PUT /users/me) → 위반 시 422
-- 약관·처리방침·만 14세 동의: 셋 다 true 여야 가입, 동의 시각·버전 저장
+- 약관·처리방침·만 14세 동의: 셋 다 true 여야 가입, 동의 시각·버전 저장 (버전은 서버 값, #21)
 - 해시: 새 해시는 Argon2id, 기존 bcrypt 해시는 로그인 성공 시 Argon2id 로 전환
 """
 from datetime import datetime, timedelta, timezone
@@ -11,6 +11,7 @@ import bcrypt
 import pytest
 from pwdlib.hashers.argon2 import Argon2Hasher
 
+from core.legal import PRIVACY_VERSION, TERMS_VERSION
 from models.user import User
 from tests.conftest import signup_body
 
@@ -73,22 +74,13 @@ def test_signup_rejects_when_any_consent_is_false(client, db_session, field):
     assert stored_user(db_session) is None
 
 
-@pytest.mark.parametrize(
-    "field", ["agree_terms", "agree_privacy", "agree_over_14", "terms_version", "privacy_version"]
-)
+# 버전 필드(terms_version·privacy_version)는 #21부터 선택 필드다 → tests/test_signup_legal_version.py
+@pytest.mark.parametrize("field", ["agree_terms", "agree_privacy", "agree_over_14"])
 def test_signup_rejects_when_consent_field_missing(client, db_session, field):
     body = signup_body("원장", EMAIL, GOOD_PASSWORD)
     del body[field]
 
     r = client.post("/auth/signup", json=body)
-
-    assert r.status_code == 422, r.text
-    assert stored_user(db_session) is None
-
-
-@pytest.mark.parametrize("field", ["terms_version", "privacy_version"])
-def test_signup_rejects_empty_version(client, db_session, field):
-    r = client.post("/auth/signup", json=signup_body("원장", EMAIL, GOOD_PASSWORD, **{field: ""}))
 
     assert r.status_code == 422, r.text
     assert stored_user(db_session) is None
@@ -103,14 +95,15 @@ def test_signup_stores_argon2id_hash_and_consent(client, db_session):
     )
 
     assert r.status_code == 200, r.text
-    assert set(r.json().keys()) == {"access_token", "token_type"}
+    assert set(r.json().keys()) == {"access_token", "token_type", "refresh_token"}  # 23a: refresh_token 추가
 
     user = stored_user(db_session)
     assert user.password.startswith("$argon2id$")
     assert "m=19456,t=2,p=1" in user.password
     assert GOOD_PASSWORD not in user.password
-    assert user.terms_version == "t-v1"
-    assert user.privacy_version == "p-v2"
+    # #21: 요청의 버전(t-v1/p-v2)이 아니라 서버가 정한 현재 버전이 저장된다
+    assert user.terms_version == TERMS_VERSION
+    assert user.privacy_version == PRIVACY_VERSION
     assert user.agreed_at is not None
     assert before - timedelta(seconds=5) <= user.agreed_at <= datetime.now(timezone.utc) + timedelta(seconds=5)
 

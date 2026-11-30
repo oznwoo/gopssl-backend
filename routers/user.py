@@ -6,6 +6,7 @@ from models.user import User
 from core.security import hash_password, create_access_token, verify_and_update_password
 from database.session import SessionLocal, get_db
 from dependencies import get_current_user
+from core.refresh_tokens import revoke_all_refresh_tokens
 from datetime import timedelta
 
 router = APIRouter(prefix="/users", tags=["users"])
@@ -76,8 +77,10 @@ def change_password(body: PasswordChange, db: Session = Depends(get_db), current
         )
 
     current_user.password = hash_password(body.new_password)
+    # 다른 기기를 포함해 그 사용자의 리프레시 토큰을 전부 폐기한다 (다시 로그인해야 갱신 가능)
+    revoke_all_refresh_tokens(db, current_user.id)
     db.commit()
-    # 한계: 기존에 발급된 토큰은 만료(24시간)까지 계속 유효하다 (토큰 무효화는 후속)
+    # 한계: 이미 발급된 액세스 토큰은 만료(ACCESS_TOKEN_EXPIRE_MINUTES)까지 유효하다
     return {"message": "비밀번호가 변경되었습니다."}
 
 
@@ -109,6 +112,8 @@ def change_email(body: EmailChange, db: Session = Depends(get_db), current_user:
 # Delete - 본인만 삭제 가능
 @router.delete("/me")
 def delete_me(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    # 리프레시 토큰은 users 삭제 시 ON DELETE CASCADE로 함께 지워진다. 명시적으로도 폐기해 둔다.
+    revoke_all_refresh_tokens(db, current_user.id)
     db.delete(current_user)
     db.commit()
     return {"message": "사용자 계정이 삭제되었습니다."}
