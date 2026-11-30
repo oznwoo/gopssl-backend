@@ -6,6 +6,9 @@
 - 로그인(가입) 한 번에서 회전으로 이어진 토큰들은 같은 family_id를 가진다.
   로그아웃과 재사용 감지는 그 묶음만 폐기하고, 비밀번호 변경·탈퇴는 그 사용자의 모든 묶음을 폐기한다.
   (재사용 감지 때 사용자 전체를 폐기하면, 옛 토큰 하나로 비밀번호 변경 뒤의 새 로그인까지 반복해서 끊을 수 있다)
+- 예외: 회전 직후 짧은 유예 시간(REFRESH_TOKEN_REUSE_GRACE_SECONDS, 기본 60초·최대 60초, 0이면 끔) 안에
+  옛 토큰이 다시 오고, 그 토큰을 대체한 새 토큰이 아직 쓰이지 않았으면 갱신 응답이 유실된 뒤의 재시도로 본다.
+  이때는 안 쓰인 새 토큰을 폐기하고 같은 묶음에서 다시 발급한다. 유예 시간은 처음 회전 시각 기준이다.
 - 함수는 commit하지 않는다. 호출한 쪽에서 commit한다.
   (단, 탈취 의심으로 묶음을 폐기하는 경우는 401을 던지기 전에 직접 commit한다)
 - 회전·전부 폐기·로그아웃(그리고 로그인)은 users 행을 FOR UPDATE로 잠가 사용자 단위로 직렬화한다.
@@ -20,7 +23,7 @@ from typing import Optional, Tuple
 from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
 
-from core.config import REFRESH_TOKEN_EXPIRE_DAYS
+from core.config import REFRESH_TOKEN_EXPIRE_DAYS, REFRESH_TOKEN_REUSE_GRACE_SECONDS
 from models.refresh_token import RefreshToken
 from models.user import User
 
@@ -78,6 +81,27 @@ def _revoke_family(db: Session, user_id: int, family_id: str) -> int:
   )
 
 
+def _unused_successor_within_grace(db: Session, row: RefreshToken) -> Optional[RefreshToken]:
+  """
+  폐기된 토큰(row)이 다시 왔을 때 응답 유실 후 재시도로 볼 수 있으면, row를 대체한 아직 안 쓰인 새 토큰을 돌려준다.
+  아래를 모두 만족해야 한다. 아니면 None (호출한 쪽은 재사용으로 처리). 호출 전에 _lock_user로 잠가 둘 것.
+    1. 회전으로 폐기됐다 (replaced_by 있음). 로그아웃·비밀번호 변경·묶음 폐기로 폐기된 토큰은 해당하지 않는다
+    2. 폐기된 지 유예 시간(REFRESH_TOKEN_REUSE_GRACE_SECONDS) 이하다. 0이면 이 기능은 꺼진다
+    3. 대체한 새 토큰이 아직 쓰이지도 폐기되지도 않았다. 이미 쓰였다면 앱이 응답을 받았다는 뜻이다
+  """
+  grace = REFRESH_TOKEN_REUSE_GRACE_SECONDS
+  if grace <= 0 or row.replaced_by is None:
+    return None
+  if _now() - row.revoked_at > timedelta(seconds=grace):
+    return None
+  successor = _reload(db, row.replaced_by)
+  if successor is None or successor.revoked_at is not None:
+    return None
+  if successor.user_id != row.user_id or successor.family_id != row.family_id:
+    return None
+  return successor
+
+
 def issue_refresh_token(db: Session, user_id: int) -> str:
   """새 로그인용 리프레시 토큰(새 묶음)을 만들고 원문을 돌려준다 (commit은 호출한 쪽)."""
   raw, _ = _new_row(db, user_id)
@@ -99,7 +123,10 @@ def rotate_refresh_token(db: Session, raw: str) -> Tuple[int, str]:
   리프레시 토큰을 검증하고 같은 묶음의 새 토큰으로 바꾼다. (user_id, 새 원문)을 돌려준다 (commit은 호출한 쪽).
 
   - 없음·해시 불일치·만료 → 401
-  - 만료 전인데 이미 폐기된 토큰 → 그 묶음(같은 로그인) 전부 폐기(commit) 후 401. 다른 로그인은 건드리지 않는다
+  - 만료 전인데 이미 폐기된 토큰
+    - 회전 직후 유예 시간 안이고 대체한 새 토큰이 아직 안 쓰였으면 → 응답 유실 후 재시도로 보고,
+      안 쓰인 새 토큰을 폐기한 뒤 같은 묶음의 새 토큰을 발급한다 (조건은 _unused_successor_within_grace)
+    - 그 밖에는 → 그 묶음(같은 로그인) 전부 폐기(commit) 후 401. 다른 로그인은 건드리지 않는다
   """
   found = _find_by_raw(db, raw)
   if found is None:
@@ -117,6 +144,17 @@ def rotate_refresh_token(db: Session, raw: str) -> Tuple[int, str]:
     raise _unauthorized()
 
   if row.revoked_at is not None:
+    successor = _unused_successor_within_grace(db, row)
+    if successor is not None:
+      # 응답 유실 후 재시도로 본다: 받지 못한 새 토큰은 폐기하고 같은 묶음에서 다시 발급한다.
+      # 버린 새 토큰은 replaced_by 없이 폐기한다 → 나중에 그 토큰이 오면 재시도가 아니라 재사용으로 처리된다.
+      # row.revoked_at은 그대로 둔다 → 유예 시간은 처음 회전 시각 기준이라 재시도를 반복해도 늘어나지 않는다.
+      successor.revoked_at = _now()
+      new_raw, new_row = _new_row(db, row.user_id, family_id=row.family_id)
+      db.flush()
+      row.replaced_by = new_row.id
+      return row.user_id, new_raw
+
     # 아직 만료 전인 폐기된 토큰의 재사용 = 탈취 의심. 누가 진짜인지 모르므로 그 로그인 묶음을 통째로 끊는다.
     # 이미 폐기된 옛 묶음이면 바뀌는 것이 없다 → 비밀번호 변경 뒤 새 로그인(새 묶음)은 영향받지 않는다.
     _revoke_family(db, row.user_id, row.family_id)
