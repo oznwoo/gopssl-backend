@@ -1,6 +1,8 @@
+import logging
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from core.feedback_mail import send_feedback_mail
@@ -16,6 +18,9 @@ router = APIRouter(tags=["feedback"])
 RATE_LIMIT_COUNT = 3
 RATE_LIMIT_WINDOW = timedelta(minutes=1)
 RATE_LIMITED = "피드백은 1분에 3건까지 보낼 수 있습니다. 잠시 후 다시 시도해 주세요."
+SAVE_FAILED = "피드백을 저장하지 못했습니다. 잠시 후 다시 시도해 주세요."
+
+logger = logging.getLogger(__name__)
 
 
 @router.post("/feedback", response_model=FeedbackRead, status_code=201)
@@ -47,7 +52,14 @@ def create_feedback(
     created_at=now,
   )
   db.add(feedback)
-  db.commit()
+  try:
+    db.commit()
+  except SQLAlchemyError as exc:
+    # DB 오류 문자열에는 SQL 매개변수(이메일·피드백 내용)가 그대로 들어간다.
+    # 원래 예외를 밖으로 던지면 서버 예외 로그에 그대로 남으므로, 예외 종류만 로그에 남기고 500으로 바꾼다.
+    db.rollback()
+    logger.error("feedback save failed: user_id=%s reason=%s", current_user.id, type(exc).__name__)
+    raise HTTPException(status_code=500, detail=SAVE_FAILED) from None
 
   # 응답을 늦추지 않게 메일은 응답 뒤에 보낸다. 실패해도 저장은 유지되고 201이다 (로그에만 남김)
   background_tasks.add_task(

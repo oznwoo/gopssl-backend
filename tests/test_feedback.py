@@ -221,6 +221,46 @@ def test_feedback_requires_login(client, db_session):
     assert stored_feedback(db_session) == []
 
 
+@pytest.mark.parametrize("field", ["content", "app_version", "device_model"])
+def test_nul_character_is_422_not_500(client, db_session, field):
+    # Postgres는 문자열의 NUL(\x00)을 저장할 수 없다 → 저장 단계 500이 아니라 검증 단계 422
+    headers = signup(client)
+    body = {"content": "의견", "app_version": "1.1.0", "device_model": "iPhone 15"}
+    body[field] = body[field] + "\x00"
+
+    r = client.post("/feedback", json=body, headers=headers)
+
+    assert r.status_code == 422, r.text
+    assert stored_feedback(db_session) == []
+
+
+def test_db_error_on_save_returns_500_without_leaking_content_to_logs(client, db_session, monkeypatch, caplog):
+    from sqlalchemy.exc import OperationalError
+    from sqlalchemy.orm import Session
+
+    headers = signup(client)
+
+    def failing_commit(self):
+        # SQLAlchemy DB 오류 문자열에는 SQL 매개변수(이메일·내용)가 그대로 들어간다
+        raise OperationalError(
+            "INSERT INTO feedback ...", {"email": EMAIL, "content": SECRET_CONTENT}, Exception("server closed")
+        )
+
+    monkeypatch.setattr(Session, "commit", failing_commit)
+    with caplog.at_level(logging.INFO):
+        r = send(client, headers, content=SECRET_CONTENT)
+    monkeypatch.undo()
+
+    assert r.status_code == 500
+    assert SECRET_CONTENT not in r.text and EMAIL not in r.text
+    logged = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert "feedback save failed" in logged
+    assert "OperationalError" in logged
+    assert SECRET_CONTENT not in logged
+    assert EMAIL not in logged
+    assert FakeSMTP.instances == []  # 저장 실패면 메일도 보내지 않는다
+
+
 # ---------------- 도배 방지 ----------------
 
 def test_fourth_feedback_within_a_minute_is_429(client, db_session):

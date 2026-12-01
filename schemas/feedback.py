@@ -12,6 +12,14 @@ class FeedbackCreate(BaseModel):
   app_version: Optional[str] = Field(default=None, max_length=50)
   device_model: Optional[str] = Field(default=None, max_length=100)
 
+  @field_validator("content", "app_version", "device_model")
+  @classmethod
+  def _reject_nul(cls, v: Optional[str]) -> Optional[str]:
+    # Postgres는 문자열의 NUL(\x00)을 저장할 수 없다 → 저장 단계의 500 대신 여기서 422
+    if v is not None and "\x00" in v:
+      raise ValueError("허용되지 않는 문자가 들어 있습니다.")
+    return v
+
   @field_validator("content")
   @classmethod
   def _check_content(cls, v: str) -> str:
