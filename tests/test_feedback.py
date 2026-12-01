@@ -261,6 +261,84 @@ def test_db_error_on_save_returns_500_without_leaking_content_to_logs(client, db
     assert FakeSMTP.instances == []  # 저장 실패면 메일도 보내지 않는다
 
 
+def test_db_error_then_failing_requery_still_returns_safe_500(client, db_session, monkeypatch, caplog):
+    """
+    commit 실패 → rollback(ORM 객체 만료) → 그 뒤 재조회도 실패하는 경우 (DB 장애가 계속될 때).
+    오류 처리에서 ORM 속성(current_user.id 등)에 접근하면 재조회 예외가 나고, 원래 INSERT 예외
+    (이메일·내용 포함)가 예외 체인에 실려 서버 로그로 나간다 → 오류 처리는 일반 값만 써야 한다.
+    """
+    from sqlalchemy.exc import OperationalError
+    from sqlalchemy.orm import Session
+
+    from routers.feedback import SAVE_FAILED
+
+    headers = signup(client)
+    real_rollback = Session.rollback
+    real_execute = Session.execute
+    state = {"db_down": False}
+
+    def failing_commit(self):
+        raise OperationalError(
+            "INSERT INTO feedback ...", {"email": EMAIL, "content": SECRET_CONTENT}, Exception("server closed")
+        )
+
+    def rollback_then_db_down(self):
+        real_rollback(self)
+        state["db_down"] = True
+
+    def execute_unless_db_down(self, *args, **kwargs):
+        if state["db_down"]:
+            raise OperationalError("SELECT users ...", {"id": 1}, Exception("server closed"))
+        return real_execute(self, *args, **kwargs)
+
+    monkeypatch.setattr(Session, "commit", failing_commit)
+    monkeypatch.setattr(Session, "rollback", rollback_then_db_down)
+    monkeypatch.setattr(Session, "execute", execute_unless_db_down)
+    with caplog.at_level(logging.INFO):
+        # 기본 TestClient는 처리되지 않은 서버 예외를 다시 던진다 → 안전한 500 응답까지 가야 통과
+        r = send(client, headers, content=SECRET_CONTENT)
+    monkeypatch.undo()
+
+    assert r.status_code == 500
+    assert r.json() == {"detail": SAVE_FAILED}
+    assert SECRET_CONTENT not in r.text and EMAIL not in r.text
+    logged = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert "feedback save failed" in logged
+    assert SECRET_CONTENT not in logged
+    assert EMAIL not in logged
+    assert FakeSMTP.instances == []
+
+
+def test_db_connection_is_returned_before_mail_is_sent(client, db_session, smtp_configured):
+    """
+    메일(BackgroundTask)은 응답 뒤에 돌지만 get_db 세션은 그 뒤에 닫힌다.
+    commit 뒤 ORM 접근이 있으면 새 트랜잭션이 열려 SMTP가 끝날 때까지 DB 연결을 잡고 있게 된다.
+    → 메일을 보내는 시점에 이 요청이 잡은 연결이 없어야 한다 (풀의 checkedout 수가 요청 전과 같아야 함).
+    """
+    import time
+
+    from database.session import engine
+
+    headers = signup(client)
+    db_session.close()  # 테스트 세션이 잡은 연결도 돌려 놓는다
+    seen = {}
+
+    class SlowSMTP(FakeSMTP):
+        def send_message(self, msg):
+            seen["checked_out"] = engine.pool.checkedout()
+            time.sleep(0.2)  # 느린 SMTP 흉내
+            super().send_message(msg)
+
+    smtplib.SMTP = SlowSMTP  # autouse fixture의 monkeypatch가 테스트 뒤 원래대로 되돌린다
+    baseline = engine.pool.checkedout()
+
+    r = send(client, headers, content="연결 반환 확인")
+
+    assert r.status_code == 201, r.text
+    assert "checked_out" in seen, "메일이 보내지지 않았다"
+    assert seen["checked_out"] == baseline, "메일을 보내는 동안 이 요청의 DB 연결이 반환되지 않았다"
+
+
 # ---------------- 도배 방지 ----------------
 
 def test_fourth_feedback_within_a_minute_is_429(client, db_session):
