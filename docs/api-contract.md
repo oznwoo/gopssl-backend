@@ -286,6 +286,46 @@ TreatmentCategory  { id, name, display_order }
 - `lat`, `lng`는 숫자가 아니라 **문자열**이다 (카카오 `y`, `x` 값 그대로. 응답 형식은 코드 기준이고 실제 카카오 응답으로는 확인하지 못했다).
 - 키워드 검색 결과마다 카카오 주소 API를 한 번씩 더 호출한다.
 
+## Feedback `/feedback`
+
+> #30(24a)에서 추가. 상태 코드는 `tests/test_feedback.py`(로컬 테스트 DB)와 로컬 서버 호출로 확인했고, 위 "호출 123건"에는 포함되지 않는다.
+
+| Method | Path | 인증 | 요청 | 성공 | 실패 | 테넌트 |
+|--------|------|------|------|------|------|--------|
+| POST | `/feedback` | ✅ | FeedbackCreate | **201** FeedbackRead | 공통, 422, **429**, 500 저장 실패 | 토큰 사용자로만 저장 |
+
+```text
+FeedbackCreate  { content: str, app_version?: str(≤50), device_model?: str(≤100) }
+                ※ content는 앞뒤 공백을 제거한 뒤 1~2000자. 비었거나 2000자를 넘으면 422. 저장되는 값도 공백을 제거한 값
+                ※ 세 필드 모두 NUL 문자(\u0000)가 들어 있으면 422
+                ※ 그 밖의 필드(email, user_id 등)는 무시된다
+FeedbackRead    { id: int, created_at: datetime }
+```
+
+- 저장되는 `email`은 요청 값이 아니라 **토큰 사용자의 현재 가입 이메일**이다 (답장용).
+- 같은 사용자가 최근 60초 안에 이미 3건을 보냈으면 **429** `피드백은 1분에 3건까지 보낼 수 있습니다. 잠시 후 다시 시도해 주세요.` 다른 사용자와는 따로 센다.
+- 부수 효과: 저장 후 응답과 별도로(BackgroundTasks) 운영자에게 메일을 보낸다.
+  - 제목 `[피드백] {가게 이름} ({email})`. 가게 이름이 없으면 `(가게 이름 없음)`
+  - Reply-To는 보낸 사용자 이메일. 본문에는 내용, 앱 버전, 기기, 시각(KST)
+  - 메일이 실패하거나 SMTP 설정이 비어 있어도 응답은 201이고 저장은 유지된다. 서버 로그에는 feedback id와 실패 사유만 남는다
+- DB 저장이 실패하면 **500** `피드백을 저장하지 못했습니다. 잠시 후 다시 시도해 주세요.` 메일은 보내지 않는다. 서버 로그에는 user id와 예외 종류만 남는다.
+- 탈퇴(`DELETE /users/me`)하면 그 사용자의 피드백도 함께 삭제된다 (`ON DELETE CASCADE`).
+
+## App config `/app-config`
+
+> #30(24a)에서 추가. 확인 방법은 Feedback과 같다.
+
+| Method | Path | 인증 | 요청 | 성공 | 실패 | 테넌트 |
+|--------|------|------|------|------|------|--------|
+| GET | `/app-config` | ✅ | 없음 | 200 AppConfig | 공통 | 해당 없음 (모든 사용자 같은 값) |
+
+```text
+AppConfig  { feedback_banner_enabled: bool }
+```
+
+- 서버 환경 변수 `FEEDBACK_BANNER_ENABLED`로 정한다. `true`·`1`·`yes`·`on`(대소문자 무시)이면 true, 그 외나 미설정이면 **false**.
+- 앱 업데이트 없이 서버 설정만 바꿔 피드백 배너를 켜고 끄기 위한 API다.
+
 ---
 
 ## Known issues

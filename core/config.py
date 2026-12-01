@@ -25,6 +25,22 @@ def parse_reuse_grace_seconds(raw: Optional[str]) -> int:
 
 REFRESH_TOKEN_REUSE_GRACE_SECONDS: int = parse_reuse_grace_seconds(os.getenv("REFRESH_TOKEN_REUSE_GRACE_SECONDS"))
 KAKAO_REST_API_KEY: str = os.getenv("KAKAO_REST_API_KEY", "")
+
+
+def parse_bool_env(raw: Optional[str]) -> bool:
+    """true/1/yes/on(대소문자·앞뒤 공백 무시)만 참. 비었거나 그 밖의 값은 거짓."""
+    return (raw or "").strip().lower() in ("true", "1", "yes", "on")
+
+
+# 베타 피드백 메일 (이슈 #30). Gmail SMTP 기준: smtp.gmail.com, 587, STARTTLS.
+# 받는 주소·호스트·계정·비밀번호 중 하나라도 비어 있으면 메일만 건너뛰고 피드백 저장은 정상 동작한다 (로컬·테스트).
+FEEDBACK_MAIL_TO: str = os.getenv("FEEDBACK_MAIL_TO", "")
+SMTP_HOST: str = os.getenv("SMTP_HOST", "")
+SMTP_PORT: int = int(os.getenv("SMTP_PORT") or "587")
+SMTP_USER: str = os.getenv("SMTP_USER", "")
+SMTP_PASSWORD: str = os.getenv("SMTP_PASSWORD", "")
+# 앱의 피드백 배너 표시 여부 (GET /app-config). 기본 false
+FEEDBACK_BANNER_ENABLED: bool = parse_bool_env(os.getenv("FEEDBACK_BANNER_ENABLED"))
 ALLOWED_ORIGINS: List[str] = os.getenv("ALLOWED_ORIGINS", "http://localhost:3000").split(",")
 
 _required = {
