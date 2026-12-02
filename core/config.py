@@ -1,8 +1,12 @@
+import logging
 import os
+import re
 from typing import List, Optional
 from dotenv import load_dotenv
 
 load_dotenv()
+
+logger = logging.getLogger(__name__)
 
 DATABASE_URL: str = os.getenv("DATABASE_URL", "")
 SECRET_KEY: str = os.getenv("SECRET_KEY", "")
@@ -41,6 +45,25 @@ SMTP_USER: str = os.getenv("SMTP_USER", "")
 SMTP_PASSWORD: str = os.getenv("SMTP_PASSWORD", "")
 # 앱의 피드백 배너 표시 여부 (GET /app-config). 기본 false
 FEEDBACK_BANNER_ENABLED: bool = parse_bool_env(os.getenv("FEEDBACK_BANNER_ENABLED"))
+
+
+def parse_version_env(key: str, raw: Optional[str]) -> Optional[str]:
+    """X.Y.Z(숫자만, 앞뒤 공백 무시)면 그 값, 비어 있으면 None. 형식이 틀리면 경고만 남기고 None (서버는 계속 뜬다)."""
+    value = (raw or "").strip()
+    if not value:
+        return None
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", value):
+        logger.warning("%s 값이 X.Y.Z 형식이 아니어서 무시합니다 (앱 업데이트 안내에 쓰지 않음)", key)
+        return None
+    return value
+
+
+# 앱 업데이트 안내용 버전 (GET /app-config, 이슈 #33). None이면 앱이 안내를 띄우지 않는다
+ANDROID_LATEST_VERSION: Optional[str] = parse_version_env(
+    "ANDROID_LATEST_VERSION", os.getenv("ANDROID_LATEST_VERSION")
+)
+ANDROID_MIN_VERSION: Optional[str] = parse_version_env("ANDROID_MIN_VERSION", os.getenv("ANDROID_MIN_VERSION"))
+ANDROID_STORE_URL: str = "https://play.google.com/store/apps/details?id=com.oznwoo.gopssl"
 ALLOWED_ORIGINS: List[str] = os.getenv("ALLOWED_ORIGINS", "http://localhost:3000").split(",")
 
 _required = {

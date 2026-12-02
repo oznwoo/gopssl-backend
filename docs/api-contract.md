@@ -313,18 +313,23 @@ FeedbackRead    { id: int, created_at: datetime }
 
 ## App config `/app-config`
 
-> #30(24a)에서 추가. 확인 방법은 Feedback과 같다.
+> #30(24a)에서 추가, #33(25a)에서 버전 필드 추가. 확인 방법은 Feedback과 같다.
 
 | Method | Path | 인증 | 요청 | 성공 | 실패 | 테넌트 |
 |--------|------|------|------|------|------|--------|
 | GET | `/app-config` | ✅ | 없음 | 200 AppConfig | 공통 | 해당 없음 (모든 사용자 같은 값) |
 
 ```text
-AppConfig  { feedback_banner_enabled: bool }
+AppConfig  { feedback_banner_enabled: bool, android_latest_version: str|null, android_min_version: str|null,
+             android_store_url: str }
 ```
 
-- 서버 환경 변수 `FEEDBACK_BANNER_ENABLED`로 정한다. `true`·`1`·`yes`·`on`(대소문자 무시)이면 true, 그 외나 미설정이면 **false**.
-- 앱 업데이트 없이 서버 설정만 바꿔 피드백 배너를 켜고 끄기 위한 API다.
+- `feedback_banner_enabled`: 서버 환경 변수 `FEEDBACK_BANNER_ENABLED`로 정한다. `true`·`1`·`yes`·`on`(대소문자 무시)이면 true, 그 외나 미설정이면 **false**.
+- `android_latest_version`(최신 버전), `android_min_version`(이보다 낮으면 반드시 업데이트): 서버 환경 변수 `ANDROID_LATEST_VERSION`, `ANDROID_MIN_VERSION`. `X.Y.Z` 형식의 문자열이다.
+  - 미설정이면 **null**. 형식이 틀리면 서버 시작 시 경고 로그를 남기고 **null** (서버는 정상 기동). null이면 앱은 안내를 띄우지 않는다.
+  - 서버는 두 값의 크기를 비교하지 않는다. 값을 바꾼 뒤에는 서버를 재시작해야 한다.
+- `android_store_url`: Play 스토어 주소. 항상 같은 값이 온다.
+- 앱 업데이트 없이 서버 설정만 바꿔 피드백 배너와 업데이트 안내를 조정하기 위한 API다.
 
 ---
 
