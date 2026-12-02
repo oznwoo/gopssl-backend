@@ -487,7 +487,7 @@ def test_app_config_banner_disabled_by_default(client, monkeypatch):
     r = client.get("/app-config", headers=headers)
 
     assert r.status_code == 200, r.text
-    assert r.json() == {"feedback_banner_enabled": False}
+    assert r.json()["feedback_banner_enabled"] is False
 
 
 def test_app_config_banner_enabled(client, monkeypatch):
@@ -497,7 +497,7 @@ def test_app_config_banner_enabled(client, monkeypatch):
     r = client.get("/app-config", headers=headers)
 
     assert r.status_code == 200, r.text
-    assert r.json() == {"feedback_banner_enabled": True}
+    assert r.json()["feedback_banner_enabled"] is True
 
 
 def test_app_config_requires_login(client):

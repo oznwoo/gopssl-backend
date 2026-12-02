@@ -38,3 +38,7 @@ class FeedbackRead(BaseModel):
 
 class AppConfig(BaseModel):
   feedback_banner_enabled: bool
+  # 앱 업데이트 안내용 (X.Y.Z). null이면 앱이 안내를 띄우지 않는다
+  android_latest_version: Optional[str] = None
+  android_min_version: Optional[str] = None
+  android_store_url: str
