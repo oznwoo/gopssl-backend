@@ -76,8 +76,8 @@ Body: username=<email>&password=<password>
 | DELETE | `/sales/{id}` | 매출 삭제 |
 
 ### 주의
-- `customer_id`는 `nullable=True` — 고객 삭제 시 NULL로 유지됨
-- `customer_name`은 별도 필드로 응답에 항상 포함 (`"알 수 없음"` fallback)
+- `customer_id`는 `nullable=True` — 고객 영구 삭제 시 NULL이 됨 (소프트 삭제는 `customer_id` 유지)
+- `customer_name`은 별도 필드로 응답에 항상 포함 (소프트 삭제는 원래 이름, 영구 삭제는 `"삭제된"`)
 
 ---
 

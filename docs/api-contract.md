@@ -188,7 +188,7 @@ DeletedCustomerRead  { id, name: str|null, detail: str|null, created_at, deleted
 - 다른 사용자의 매출은 `GET`이면 404, `PUT`·`DELETE`면 403이다 (KI-14).
 - `by_date`에서 `date` 오류는 422가 아니라 **400**이다.
 - `SaleCreate`의 `detail`, `payment_type`, `total_amount`는 `null`은 허용하지만 **키 자체는 필수**다. 빠지면 422.
-- `customer_name`: 고객이 soft delete되었거나 없으면 `"삭제된"`이다. 이때 `is_customer_deleted: true`이고, 영구 삭제면 `customer_id: null`이다.
+- `customer_name`: soft delete된 고객은 원래 이름, 영구 삭제된 고객(고객 행 없음)은 `"삭제된"`이다. 두 경우 모두 `is_customer_deleted: true`이고, 영구 삭제면 `customer_id: null`이다. 고객 이름이 `null`이면 빈 문자열이다.
 - `num_of_visits`
   - 생성: 해당 `customer_id`의 기존 매출 수 + 1 (⚠️ KI-2)
   - 수정: 고객이 바뀌면 새 고객 기준으로 다시 계산하고, 그대로면 유지한다.
@@ -388,7 +388,7 @@ Python 3.8에서 드라이버 미지정 URL, 그리고 운영 서버의 실제 �
 | `/treatment-categories` | `/categories` |
 | `PUT /users/{id}` | `PUT /users/me` (`/users/{id}`는 404) |
 | `GET /customers/search?name=` | 없음 (`customer_id` 파싱 실패로 422) |
-| 삭제 고객의 `customer_name`은 `"알 수 없음"` | `"삭제된"` |
+| 삭제 고객의 `customer_name`은 `"알 수 없음"` | soft delete는 원래 이름, 영구 삭제는 `"삭제된"` |
 | 토큰 만료 24시간 | refresh로 받은 토큰은 30분 |
 | 표에 없음 | `DELETE /users/me`, `GET /sales/`, `/customers/deleted`, `/restore`, `/permanent` |
 | 고객 기본값 `"신규"` | 스키마 `"신규"`, 모델 `"신규고객님"` (KI-18). `data-model.md`도 같다. |
