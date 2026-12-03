@@ -7,7 +7,7 @@ User (1) ──< Customer (N)
 User (1) ──< Sale (N)
 User (1) ──< Treatment (N)
 User (1) ──< TreatmentCategory (N)
-Customer (1) ──< Sale (N)          ※ ondelete="SET NULL" — 고객 삭제 시 Sale.customer_id = NULL
+Customer (1) ──< Sale (N)          ※ ondelete="SET NULL" — 고객 영구 삭제 시 Sale.customer_id = NULL (소프트 삭제는 유지)
 Sale (1) ──< SaleTreatment (N)    ※ ondelete="CASCADE"
 Treatment (1) ──< SaleTreatment (N) ※ ondelete="SET NULL"
 TreatmentCategory (1) ──< Treatment (N)
@@ -34,7 +34,7 @@ phone_number, detail, created_at
 ### Sale
 ```python
 id, user_id (FK→users, CASCADE),
-customer_id (FK→customers, SET NULL, nullable=True),  # 고객 삭제 후 NULL
+customer_id (FK→customers, SET NULL, nullable=True),  # 고객 영구 삭제 후 NULL (소프트 삭제는 유지)
 sale_date (Date), detail, payment_type, total_amount,
 num_of_visits, extra_prices (JSON), created_at
 ```
@@ -73,8 +73,8 @@ detail: Optional[str] = None
 
 ### SaleRead (중요)
 ```python
-customer_id: Optional[int] = None   # nullable — 삭제된 고객 대응
-customer_name: str                   # 항상 포함, 삭제 시 "알 수 없음"
+customer_id: Optional[int] = None   # nullable — 영구 삭제된 고객 대응
+customer_name: str                   # 항상 포함, 소프트 삭제는 원래 이름, 영구 삭제는 "삭제된"
 ```
 
 ### Token
@@ -94,7 +94,8 @@ token_type: str
 
 ### 신규 고객 자동 정리
 - 조건: `name = "신규"` AND `created_at < 현재 - 180일`
-- 고객만 삭제, 연결된 Sale은 `customer_id = NULL`로 유지
+- 소프트 삭제(`is_deleted = true`, `deleted_at` 기록). 연결된 Sale의 `customer_id`는 유지되고, 복구할 수 있음
+- Sale의 `customer_id`가 NULL이 되는 것은 고객을 영구 삭제(`DELETE /customers/{customer_id}/permanent`)할 때뿐. 자동 영구 삭제는 없음
 - 엔드포인트: `DELETE /customers/cleanup/inactive`
 - 호출 시점: 프론트엔드 앱 부팅 시 (자동 로그인 성공 후)
 
