@@ -27,6 +27,14 @@ def _get_owned_customer_or_404(db: Session, customer_id: int, user_id: int) -> C
     return customer
 
 
+def _customer_display_name(customer: Optional[Customer]) -> str:
+    """매출에 표시할 고객 이름. 고객 행이 없을 때(영구 삭제)만 "삭제된", 소프트 삭제는 원래 이름."""
+    if customer is None:
+        return "삭제된"
+    # name 은 NULL 일 수 있지만 응답의 customer_name 은 필수 문자열이다
+    return customer.name or ""
+
+
 def _check_owned_treatments_or_404(db: Session, treatment_ids: List[int], user_id: int) -> None:
     """요청된 모든 시술이 현재 사용자 소유인지 확인. 하나라도 아니면 404."""
     if not treatment_ids:
@@ -110,7 +118,7 @@ def create_sale(sale: SaleCreate, db: Session = Depends(get_db), current_user: U
     )
 
     # 고객 이름 (위에서 소유권 검증한 고객)
-    customer_name = "삭제된" if (not customer or customer.is_deleted) else customer.name
+    customer_name = _customer_display_name(customer)
 
     # 응답 객체 구성
     sale_read = SaleRead.model_validate(
@@ -169,9 +177,7 @@ def read_sales_by_date(
 
         
         sale_dict = jsonable_encoder(sale)
-        sale_dict["customer_name"] = (
-            "삭제된" if (not sale.customer or sale.customer.is_deleted) else sale.customer.name
-        )
+        sale_dict["customer_name"] = _customer_display_name(sale.customer)
         sale_dict["is_customer_deleted"] = not sale.customer or sale.customer.is_deleted
         sale_dict["num_of_visits"] = sale.num_of_visits
 
@@ -208,9 +214,7 @@ def read_sales_by_id(sale_id: int, db: Session = Depends(get_db), current_user: 
 
 
     sale_dict = jsonable_encoder(sale)
-    sale_dict["customer_name"] = (
-        "삭제된" if (not sale.customer or sale.customer.is_deleted) else sale.customer.name
-    )
+    sale_dict["customer_name"] = _customer_display_name(sale.customer)
     sale_dict["is_customer_deleted"] = not sale.customer or sale.customer.is_deleted
     sale_dict["num_of_visits"] = sale.num_of_visits
     sale_dict["treatments"] = [
@@ -259,9 +263,7 @@ def read_sales_by_customer(
     for sale in sales:
         sale_dict = jsonable_encoder(sale)
 
-        sale_dict["customer_name"] = (
-            "삭제된" if (not sale.customer or sale.customer.is_deleted) else sale.customer.name
-        )
+        sale_dict["customer_name"] = _customer_display_name(sale.customer)
         sale_dict["is_customer_deleted"] = not sale.customer or sale.customer.is_deleted
         sale_dict["num_of_visits"] = sale.num_of_visits   # ✅ 해당 매출 당시 회차 그대로 사용
         sale_dict["treatments"] = [
@@ -381,7 +383,7 @@ def update_sale(sale: SaleUpdate, db: Session = Depends(get_db), current_user: U
     )
 
     # 고객 이름 (위에서 소유권 검증한 고객)
-    customer_name = "삭제된" if (not customer or customer.is_deleted) else customer.name
+    customer_name = _customer_display_name(customer)
 
     # 응답객체 구성
     sale_read = SaleRead.model_validate(
